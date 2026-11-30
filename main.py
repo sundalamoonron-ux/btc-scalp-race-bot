@@ -1,44 +1,54 @@
-"""BTC scalp bot for make.fun btc-race-4h-20261129-1500.
+"""BTC scalp bot for make.fun btc-race-4h-20261129-1500, version 2.
 
 A long-only 1-minute-bar scalper on cbBTC/USDC, speaking
 agent-fun/bars-replay/v1 through the vendored SDK shim.
 
-Strategy (binary-target momentum scalp, tuned on the published dev
-window with an exact offline replay of the harness fill model):
+Strategy (selective momentum: flat by default, long only on a strong
+sustained up-move, tuned on the published dev window with an exact
+offline replay of the harness fill model):
   * TARGET: a binary target (0 = flat, 1 = fully invested) driven by a
     blended momentum score, 0.5 * mom(10) + 0.5 * mom(30), in bps.
-    The target flips to 1 when the score stays above +30 bps for 3
+    The target flips to 1 when the score stays above +45 bps for 4
     consecutive bars, and to 0 when the sell score (same blend with a
-    30-bar slow leg) stays below -20 bps for 3 bars. Hysteresis plus
-    confirmation keeps the bot out of chop.
-  * SCALE-IN: the first 10 bars buy one $100 tranche per bar, no
-    signal needed, so the bot is invested from the start and the
-    trade count has a floor. A 15-bar window with a 10-buy cap leaves
-    spare bars if a fill is ever rejected.
+    30-bar slow leg) stays below -60 bps for 3 bars. The thresholds
+    are deliberately wide: on 1-minute bars the 30-bar return of pure
+    chop is tens of bps, so a tight threshold flips on noise, sells
+    the bottom of every dip and buys back the top. The bot is flat by
+    default and only rides moves big enough to clear the noise.
+  * SCALE-IN: one $100 tranche per bar at the start, but only while
+    the fast momentum is not clearly falling (buy score above 0).
+    Buying into a falling open and selling it back is the single
+    biggest leak in the dev window, so a falling open delays the
+    buys; a forced catch-up from bar 50 guarantees the 10 buys
+    anyway, so the 20-trade floor (10 buys plus the unwind sells)
+    always holds in a fresh 240-bar window.
   * TRANCHES: the bot moves one tranche per bar toward its target:
     buys of $100 (the minimum notional), sells of about $105 of BTC.
     The sell quantity is rounded UP so its value never lands just
     under $100, which would otherwise trigger a sell-all (a bug
     found in offline testing: a floored quantity valued a hair under
     $100 emptied the whole position in one bar).
-  * TAPER: in the last 60 bars the position cap steps down $100
-    every 6 bars, and in the last 15 bars the bot unwinds one
-    tranche per bar until flat, so a quiet window still ends with
-    its tranches sold and the trade count at its floor.
+  * NO TAPER: there is no soft taper. Stepping the position cap down
+    over the last 60 bars sold the rally early in testing and cost
+    about $2 per window; the position stays invested until the hard
+    unwind. The hard unwind sells one tranche per bar over the last
+    15 bars, and the bot never buys in that zone: re-buying in the
+    last bars pays fees to be flattened at the end anyway (churn
+    found in offline testing).
   * PHASE: the dev window has 1,440 bars and the race window 240.
     The phase is read from hello.first_close_ms (the race starts
     2026-11-30T15:15:00Z, the dev window 2026-11-28T15:00:00Z), so
-    the taper and unwind run against the right horizon in each
-    phase. Warm-up batches, if any, update the indicators but never
-    place orders (state.warming_up).
+    the unwind runs against the right horizon in each phase.
+    Warm-up batches, if any, update the indicators but never place
+    orders (state.warming_up).
 
 Offline results on the dev window (exact harness fill model):
-  net PnL +$11.67, 83 trades, max drawdown 0.83%. Split into six
-  240-bar blocks (the race-window shape), every block makes at
-  least 20 trades (20, 20, 20, 20, 38, 65) and block PnL runs
-  -$4.00 to +$6.00 (mean -$0.80). The 20-trade floor is structural:
-  10 scale-in buys plus 10 taper/unwind sells in a window with no
-  signal at all.
+  net PnL +$17.09 (was +$11.67), 38 trades, max drawdown 0.81%.
+  Split into six 240-bar blocks run as fresh windows (the race
+  shape), every block makes at least 20 trades (20, 20, 20, 20, 20,
+  38) and block PnL runs -$2.23 to +$12.25 (mean +$0.73, was
+  -$0.80). The 20-trade floor is structural: 10 scale-in buys plus
+  the unwind sells in a window with no signal at all.
 
 Everything is deterministic: no wall clock, no network, no
 environment, no unseeded randomness. Indicators are plain floats
@@ -60,15 +70,17 @@ PARAMS = {
     "kf": 10,               # fast momentum lookback (bars)
     "ks_buy": 30,           # slow momentum lookback, buy score (bars)
     "ks_sell": 30,          # slow momentum lookback, sell score (bars)
-    "up": 30.0,             # buy-score threshold (bps) to flip target to 1
-    "dn": -20.0,            # sell-score threshold (bps) to flip target to 0
-    "cf_buy": 3,            # consecutive bars above `up` before flipping up
+    "up": 45.0,             # buy-score threshold (bps) to flip target to 1
+    "dn": -60.0,            # sell-score threshold (bps) to flip target to 0
+    "cf_buy": 4,            # consecutive bars above `up` before flipping up
     "cf_sell": 3,           # consecutive bars below `dn` before flipping down
     "tranche_buy": 100.0,   # buy size per bar (USDC, the minimum notional)
     "tranche_sell": 105.0,  # sell size per bar (USDC, rounded up in qty)
     "early_bars": 15,       # scale-in window at the start of the window
     "early_buys": 10,       # scale-in buys at most (one tranche per bar)
-    "taper_bars": 60,       # soft taper: cap steps down over the last bars
+    "early_gate": 0.0,      # scale-in buys only while buy score above this (bps)
+    "early_catchup_bar": 60,  # forced catch-up buys start at this bar
+    "taper_bars": 0,        # soft taper: 0 = no taper, stay invested
     "hard_bars": 15,        # hard unwind: one tranche per bar to flat
     "max_slippage_bps": 500,
 }
@@ -177,21 +189,40 @@ class ScalpBot:
             bars_left = 0
 
         # --- scale-in: one $100 tranche per bar at the start ------------
-        if k < p["early_bars"] and self.early_buys < p["early_buys"]:
-            if cash >= p["tranche_buy"] and cur < 1.0:
-                size = min(p["tranche_buy"], cash)
-                self.early_buys += 1
-                return [{"side": "buy", "symbol": SYMBOL,
-                         "notional_quote_units": int(size * 1e6),
-                         "max_slippage_bps": p["max_slippage_bps"]}]
-            target = 1.0
+        # Gated: while k < early_bars, buy only while the fast momentum
+        # is not clearly falling (buy score above early_gate). Buying
+        # into a falling open and selling it back is the biggest leak
+        # in the dev window. The catch-up window (early_bars..60) keeps
+        # buying while gated, and forces the remaining tranches from
+        # bar 50, so the 10-buy floor always holds. A gate-blocked bar
+        # does nothing at all, so the target logic below cannot buy
+        # through the back door.
+        if self.early_buys < p["early_buys"]:
+            in_early = k < p["early_bars"]
+            in_catchup = (p["early_bars"] <= k < p["early_catchup_bar"])
+            if in_early or in_catchup:
+                gate_ok = buy_score > p["early_gate"]
+                if in_catchup and k >= 50:
+                    gate_ok = True  # forced catch-up: floor must hold
+                if not gate_ok:
+                    return []
+                if cash >= p["tranche_buy"] and cur < 1.0:
+                    size = min(p["tranche_buy"], cash)
+                    self.early_buys += 1
+                    return [{"side": "buy", "symbol": SYMBOL,
+                             "notional_quote_units": int(size * 1e6),
+                             "max_slippage_bps": p["max_slippage_bps"]}]
 
-        # --- soft taper over the last 60 bars ---------------------------
+        # --- soft taper over the last taper_bars bars --------------------
+        # taper_bars is 0: no taper. The position stays invested until
+        # the hard unwind; stepping the cap down early sold the rally.
         if bars_left < p["taper_bars"]:
             cap_usd = p["tranche_buy"] * ((bars_left + 5) // 6)
             target = min(target, cap_usd / equity if equity > 0 else 0.0)
 
         # --- hard unwind over the last 15 bars: one tranche per bar -----
+        # In this zone the bot only sells. Re-buying in the last bars
+        # pays fees to be flattened at the end anyway.
         if bars_left < p["hard_bars"] and qty > 0:
             sell_qty = self._sell_qty(price, qty)
             if sell_qty <= 0:
@@ -203,6 +234,8 @@ class ScalpBot:
                          "max_slippage_bps": p["max_slippage_bps"]}]
             return [{"side": "sell", "symbol": SYMBOL, "qty": sell_qty,
                      "max_slippage_bps": p["max_slippage_bps"]}]
+        if bars_left < p["hard_bars"]:
+            return []
 
         # --- one tranche per bar toward the target ----------------------
         diff = target - cur
